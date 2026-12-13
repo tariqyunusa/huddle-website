@@ -49,7 +49,7 @@ export default function Hero() {
           certified
         </p>
       </div>
-      <Trees parallax ground="h-8" className="mt-20" />
+      <Trees ground="h-8" className="mt-20" />
     </section>
   );
 }
