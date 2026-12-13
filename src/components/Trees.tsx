@@ -1,18 +1,101 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import { gsap, ScrollTrigger, prefersReducedMotion } from "@/lib/gsap";
+import { useEffect, useRef, type ReactNode } from "react";
+import * as THREE from "three";
+import { gsap, prefersReducedMotion } from "@/lib/gsap";
 
-const W = 1440;
-const H = 240;
+const BASE_W = 1440; // world units visible at minimum
+const BASE_H = 240;
+const SPAN = 1900; // trees are generated from -SPAN to +SPAN
+const RADIUS = 170; // how far from the cursor trees still react (world units)
+const LEAN = 44; // max sideways bend of a tree top
+const STIFF = 110; // spring stiffness: higher = snappier
+const DAMP = 4; // spring damping: lower = bouncier
 
-// back to front; each layer is one <path> holding every tree in that row
-const LAYERS = [
-  { fill: "var(--color-tree-1)", base: 170, step: 46, h: [95, 135], seed: 1 },
-  { fill: "var(--color-tree-2)", base: 190, step: 42, h: [85, 125], seed: 2 },
-  { fill: "var(--color-tree-3)", base: 212, step: 38, h: [75, 110], seed: 3 },
-  { fill: "var(--color-tree-4)", base: 238, step: 34, h: [60, 95], seed: 4 },
+type Rgb = [number, number, number];
+type Layer = {
+  token: string;
+  fallback: string;
+  base: number;
+  step: number;
+  h: [number, number];
+  depth: number;
+  seed: number;
+};
+
+// back to front; depth scales how strongly a row reacts
+const LAYERS: Layer[] = [
+  {
+    token: "--color-tree-1",
+    fallback: "#cfe1ff",
+    base: 70,
+    step: 44,
+    h: [100, 150],
+    depth: 0.25,
+    seed: 1,
+  },
+  {
+    token: "--color-tree-2",
+    fallback: "#9ec4ff",
+    base: 50,
+    step: 40,
+    h: [90, 135],
+    depth: 0.5,
+    seed: 2,
+  },
+  {
+    token: "--color-tree-3",
+    fallback: "#3f89ff",
+    base: 28,
+    step: 36,
+    h: [78, 118],
+    depth: 0.75,
+    seed: 3,
+  },
+  {
+    token: "--color-tree-4",
+    fallback: "#0a35a8",
+    base: 2,
+    step: 32,
+    h: [62, 100],
+    depth: 1,
+    seed: 4,
+  },
 ];
 
-// seeded PRNG so server and client render the same trees
+const VERT = /* glsl */ `
+  uniform float uTime;
+  uniform float uMouse;   // cursor x in world units
+  uniform float uPush;    // spring-driven push, about -1..1
+  uniform float uWobble;  // spring energy, drives the per-tree jiggle
+  uniform float uRadius;
+  uniform float uActive;  // 0 when nothing is reacting
+  uniform float uIdle;
+  uniform float uAmp;     // per-row strength
+  attribute float aSway;  // 0 at the base, 1 at the tip
+  attribute float aPhase;
+  attribute float aCx;    // trunk x of the tree this vertex belongs to
+  attribute vec3 aColor;
+  varying vec3 vColor;
+  void main() {
+    float s = aSway * aSway;
+    // only trees near the cursor feel the push
+    float infl = 1.0 - smoothstep(0.0, uRadius, abs(aCx - uMouse));
+    infl *= infl * uActive;
+    // each tree rings at its own frequency during the rebound
+    float wob = sin(uTime * (9.0 + aPhase) + aPhase * 3.0) * uWobble * 0.4;
+    float bend = (uPush + wob) * infl * uAmp * ${LEAN.toFixed(1)}
+               + sin(uTime * 0.9 + aPhase) * 1.2 * uIdle;
+    vec3 p = position;
+    p.x += s * bend;
+    vColor = aColor;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+  }
+`;
+const FRAG = /* glsl */ `
+  varying vec3 vColor;
+  void main() { gl_FragColor = vec4(vColor, 1.0); }
+`;
+
+// seeded PRNG: the forest is identical on every load
 function rng(seed: number) {
   return () => {
     seed = (seed + 0x6d2b79f5) | 0;
@@ -22,47 +105,129 @@ function rng(seed: number) {
   };
 }
 
-// a three-tier fir
-function fir(cx: number, base: number, w: number, h: number) {
-  const top = base - h,
-    y1 = base - h * 0.64,
-    y2 = base - h * 0.34;
-  const pts = [
-    [cx, top],
-    [cx + w * 0.17, y1],
-    [cx + w * 0.08, y1],
-    [cx + w * 0.31, y2],
-    [cx + w * 0.15, y2],
-    [cx + w * 0.5, base],
-    [cx - w * 0.5, base],
-    [cx - w * 0.15, y2],
-    [cx - w * 0.31, y2],
-    [cx - w * 0.08, y1],
-    [cx - w * 0.17, y1],
-  ];
-  return (
-    "M" + pts.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join("L") + "Z"
-  );
+function hexToRgb(hex: string): Rgb {
+  let h = hex.trim().replace("#", "");
+  if (h.length === 3)
+    h = h
+      .split("")
+      .map((c) => c + c)
+      .join("");
+  const n = parseInt(h, 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
-function build() {
-  return LAYERS.map((l) => {
-    const r = rng(l.seed * 9973);
-    let d = "";
-    for (let x = -l.step; x < W + l.step; x += l.step * (0.7 + r() * 0.6)) {
-      const h = l.h[0] + r() * (l.h[1] - l.h[0]);
-      d += fir(x, l.base, h * (0.5 + r() * 0.2), h);
+// One side of a spruce, from the tip down. dx = distance from the trunk, dy = distance below the tip.
+function profile(
+  r: () => number,
+  h: number,
+  w: number,
+  tiers: number,
+): [number, number][] {
+  const env = (y: number) => (w / 2) * Math.pow(Math.max(y, 0) / h, 0.88);
+  const pts: [number, number][] = [];
+  for (let i = 0; i < tiers; i++) {
+    const t0 = i / tiers;
+    const t1 = (i + 1) / tiers;
+    const yIn = h * (t0 + 0.025 + 0.02 * r());
+    const yOut = h * (t1 - 0.01 - 0.06 * r());
+    const xIn = env(yIn) * (0.22 + 0.12 * r());
+    const xOut = env(yOut) * (0.9 + 0.18 * r());
+    pts.push([xIn, yIn]);
+    // arched middle point so each branch droops instead of running straight
+    pts.push([xIn + (xOut - xIn) * 0.55, yIn + (yOut - yIn) * 0.36]);
+    pts.push([xOut, yOut]);
+  }
+  return pts;
+}
+
+type Buf = {
+  pos: number[];
+  sway: number[];
+  phase: number[];
+  cx: number[];
+  col: number[];
+  idx: number[];
+};
+
+function addHalf(
+  b: Buf,
+  pts: THREE.Vector2[],
+  cx: number,
+  base: number,
+  h: number,
+  phase: number,
+  rgb: Rgb,
+  mul: number,
+) {
+  const faces = THREE.ShapeUtils.triangulateShape(pts, []);
+  const start = b.pos.length / 3;
+  for (const p of pts) {
+    const s = THREE.MathUtils.clamp((p.y - base) / h, 0, 1);
+    const k = mul * (0.86 + 0.14 * s); // darker toward the base
+    b.pos.push(p.x, p.y, 0);
+    b.sway.push(s);
+    b.phase.push(phase);
+    b.cx.push(cx);
+    b.col.push(
+      Math.min(1, rgb[0] * k),
+      Math.min(1, rgb[1] * k),
+      Math.min(1, rgb[2] * k),
+    );
+  }
+  for (const f of faces) b.idx.push(start + f[0], start + f[1], start + f[2]);
+}
+
+function buildLayer(cfg: Layer, rgb: Rgb) {
+  const r = rng(cfg.seed * 9973);
+  const b: Buf = { pos: [], sway: [], phase: [], cx: [], col: [], idx: [] };
+
+  for (let x = -SPAN; x < SPAN; x += cfg.step * (0.65 + r() * 0.7)) {
+    let h = cfg.h[0] + r() * (cfg.h[1] - cfg.h[0]);
+    if (r() < 0.12) h *= 1.22; // the odd tall one
+    const w = h * (0.4 + r() * 0.16);
+    const tiers = Math.round(6 + h / 16);
+    const tone = 0.96 + r() * 0.08;
+    const phase = r() * Math.PI * 2;
+    const tipOff = (r() - 0.5) * w * 0.14;
+
+    for (const sign of [1, -1] as const) {
+      const pts = (
+        [[0, 0], ...profile(r, h, w, tiers), [0, h]] as [number, number][]
+      ).map(
+        ([dx, dy]) =>
+          new THREE.Vector2(
+            x + sign * dx + tipOff * (1 - dy / h),
+            cfg.base + h - dy,
+          ),
+      );
+      // light from the upper left: left face lit, right face shaded
+      addHalf(
+        b,
+        pts,
+        x,
+        cfg.base,
+        h,
+        phase,
+        rgb,
+        tone * (sign === -1 ? 1.05 : 0.93),
+      );
     }
-    return { fill: l.fill, d };
-  });
+  }
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(b.pos, 3));
+  g.setAttribute("aSway", new THREE.Float32BufferAttribute(b.sway, 1));
+  g.setAttribute("aPhase", new THREE.Float32BufferAttribute(b.phase, 1));
+  g.setAttribute("aCx", new THREE.Float32BufferAttribute(b.cx, 1));
+  g.setAttribute("aColor", new THREE.Float32BufferAttribute(b.col, 3));
+  g.setIndex(b.idx);
+  return g;
 }
 
 type Props = {
   className?: string;
   /** Tailwind height class for the solid band under the trees */
   ground?: string;
-  /** Subtle scroll parallax between the tree rows */
-  parallax?: boolean;
   /** Rendered inside the ground band (footer text, links) */
   children?: ReactNode;
 };
@@ -70,49 +235,185 @@ type Props = {
 export default function Trees({
   className = "",
   ground = "h-8",
-  parallax = false,
   children,
 }: Props) {
-  const layers = useMemo(build, []);
-  const root = useRef<HTMLDivElement>(null);
+  const host = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!parallax || prefersReducedMotion()) return;
-    const ctx = gsap.context(() => {
-      gsap.utils.toArray<SVGGElement>("[data-layer]").forEach((g, i) => {
-        gsap.to(g, {
-          y: (LAYERS.length - 1 - i) * 9,
-          ease: "none",
-          scrollTrigger: {
-            trigger: root.current,
-            start: "top bottom",
-            end: "bottom top",
-            scrub: true,
-          },
-        });
+    const el = host.current;
+    if (!el) return;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    } catch {
+      return; // no WebGL: the ground band still renders
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setClearColor(0x000000, 0);
+    Object.assign(renderer.domElement.style, {
+      position: "absolute",
+      inset: "0",
+      width: "100%",
+      height: "100%",
+    });
+    el.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-1, 1, 1, 0, -10, 10);
+    const reduce = prefersReducedMotion();
+
+    // shared by every row; only uAmp differs per row
+    const shared = {
+      uTime: { value: 0 },
+      uMouse: { value: 0 },
+      uPush: { value: 0 },
+      uWobble: { value: 0 },
+      uRadius: { value: RADIUS },
+      uActive: { value: 0 },
+      uIdle: { value: reduce ? 0 : 1 },
+    };
+
+    const css = getComputedStyle(document.documentElement);
+    const materials: THREE.ShaderMaterial[] = [];
+    const meshes = LAYERS.map((cfg, i) => {
+      const rgb = hexToRgb(css.getPropertyValue(cfg.token) || cfg.fallback);
+      const material = new THREE.ShaderMaterial({
+        vertexShader: VERT,
+        fragmentShader: FRAG,
+        uniforms: { ...shared, uAmp: { value: 0.5 + 0.5 * cfg.depth } },
+        side: THREE.DoubleSide,
+        depthTest: false,
+        depthWrite: false,
       });
-    }, root);
-    return () => ctx.revert();
-  }, [parallax]);
+      materials.push(material);
+      const mesh = new THREE.Mesh(buildLayer(cfg, rgb), material);
+      mesh.renderOrder = i;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      return mesh;
+    });
+
+    const draw = () => renderer.render(scene, camera);
+
+    const resize = () => {
+      const cw = el.clientWidth;
+      const ch = el.clientHeight;
+      if (!cw || !ch) return;
+      renderer.setSize(cw, ch, false);
+      // "cover": keep trees proportional, crop the sides or the top
+      const s = Math.max(cw / BASE_W, ch / BASE_H);
+      const vw = cw / s;
+      const vh = ch / s;
+      camera.left = -vw / 2;
+      camera.right = vw / 2;
+      camera.top = vh;
+      camera.bottom = 0;
+      camera.updateProjectionMatrix();
+      draw();
+    };
+    const ro = new ResizeObserver(resize);
+    ro.observe(el);
+    resize();
+
+    const dispose = () => {
+      ro.disconnect();
+      meshes.forEach((m) => m.geometry.dispose());
+      materials.forEach((m) => m.dispose());
+      renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
+    };
+
+    // reduced motion: one static frame
+    if (reduce) return dispose;
+
+    let targetX = 0; // cursor in world units
+    let smoothX = 0;
+    let push = 0; // spring state
+    let pushVel = 0;
+    let hovering = false;
+    let visible = true;
+
+    const toWorld = (clientX: number) => {
+      const rect = el.getBoundingClientRect();
+      const t = (clientX - rect.left) / (rect.width || 1);
+      return camera.left + t * (camera.right - camera.left);
+    };
+    const onEnter = (e: PointerEvent) => {
+      targetX = smoothX = toWorld(e.clientX); // no sweep on first contact
+      hovering = true;
+    };
+    const onMove = (e: PointerEvent) => {
+      targetX = toWorld(e.clientX);
+      hovering = true;
+    };
+    const onLeave = () => {
+      hovering = false;
+    };
+
+    // listeners live on the trees only, not the window
+    el.addEventListener("pointerenter", onEnter);
+    el.addEventListener("pointermove", onMove, { passive: true });
+    el.addEventListener("pointerleave", onLeave);
+
+    const io = new IntersectionObserver(
+      ([entry]) => {
+        visible = entry.isIntersecting;
+      },
+      { rootMargin: "100px" },
+    );
+    io.observe(el);
+
+    const tick = (time: number, delta: number) => {
+      if (!visible) return;
+      const dt = Math.min(delta / 1000, 0.033);
+
+      // the gap between cursor and its smoothed follower is the "wind"
+      smoothX += (targetX - smoothX) * Math.min(1, dt * 9);
+      const drive = hovering
+        ? THREE.MathUtils.clamp((targetX - smoothX) / 70, -1, 1)
+        : 0;
+
+      // underdamped spring: overshoots and rings after you leave
+      pushVel += ((drive - push) * STIFF - pushVel * DAMP) * dt;
+      push += pushVel * dt;
+
+      // keep the reaction alive until the spring has settled
+      const energy = Math.abs(push) + Math.abs(pushVel) * 0.1;
+      const wantActive = hovering || energy > 0.02 ? 1 : 0;
+      shared.uActive.value +=
+        (wantActive - shared.uActive.value) * Math.min(1, dt * 6);
+
+      shared.uMouse.value = smoothX;
+      shared.uPush.value = push;
+      shared.uWobble.value = THREE.MathUtils.clamp(
+        Math.abs(pushVel) * 0.1,
+        0,
+        1,
+      );
+      shared.uTime.value = time;
+      draw();
+    };
+    gsap.ticker.add(tick);
+
+    return () => {
+      gsap.ticker.remove(tick);
+      el.removeEventListener("pointerenter", onEnter);
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerleave", onLeave);
+      io.disconnect();
+      dispose();
+    };
+  }, []);
 
   return (
-    <div ref={root} className={`w-full ${className}`}>
+    <div className={`w-full ${className}`}>
       <div
-        className="relative h-[clamp(110px,15vw,210px)] overflow-hidden"
+        ref={host}
         aria-hidden
-      >
-        <svg
-          viewBox={`0 0 ${W} ${H}`}
-          preserveAspectRatio="xMidYMax slice"
-          className="absolute inset-0 size-full"
-        >
-          {layers.map((l, i) => (
-            <g key={i} data-layer style={{ fill: l.fill }}>
-              <path d={l.d} />
-            </g>
-          ))}
-        </svg>
-      </div>
+        className="relative h-[clamp(110px,15vw,210px)] touch-pan-y overflow-hidden"
+      />
       <div className={`-mt-px bg-ground ${ground}`}>{children}</div>
     </div>
   );
