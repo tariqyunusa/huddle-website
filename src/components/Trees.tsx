@@ -6,9 +6,9 @@ const BASE_W = 1440; // world units visible at minimum
 const BASE_H = 240;
 const SPAN = 1900; // trees are generated from -SPAN to +SPAN
 const RADIUS = 170; // how far from the cursor trees still react (world units)
-const LEAN = 44; // max sideways bend of a tree top
-const STIFF = 110; // spring stiffness: higher = snappier
-const DAMP = 4; // spring damping: lower = bouncier
+const LEAN = 34; // max sideways bend of a tree top
+const STIFF = 60; // spring stiffness: higher = snappier
+const DAMP = 7; // spring damping: lower = bouncier
 
 type Rgb = [number, number, number];
 type Layer = {
@@ -81,7 +81,7 @@ const VERT = /* glsl */ `
     float infl = 1.0 - smoothstep(0.0, uRadius, abs(aCx - uMouse));
     infl *= infl * uActive;
     // each tree rings at its own frequency during the rebound
-    float wob = sin(uTime * (9.0 + aPhase) + aPhase * 3.0) * uWobble * 0.4;
+    float wob = sin(uTime * (9.0 + aPhase) + aPhase * 3.0) * uWobble * 0.25;
     float bend = (uPush + wob) * infl * uAmp * ${LEAN.toFixed(1)}
                + sin(uTime * 0.9 + aPhase) * 1.2 * uIdle;
     vec3 p = position;
@@ -332,6 +332,7 @@ export default function Trees({
     let smoothX = 0;
     let push = 0; // spring state
     let pushVel = 0;
+    let eased = 0; // smoothed drive
     let hovering = false;
     let visible = true;
 
@@ -370,25 +371,28 @@ export default function Trees({
       const dt = Math.min(delta / 1000, 0.033);
 
       // the gap between cursor and its smoothed follower is the "wind"
-      smoothX += (targetX - smoothX) * Math.min(1, dt * 9);
-      const drive = hovering
-        ? THREE.MathUtils.clamp((targetX - smoothX) / 70, -1, 1)
-        : 0;
+      smoothX += (targetX - smoothX) * Math.min(1, dt * 7);
 
-      // underdamped spring: overshoots and rings after you leave
-      pushVel += ((drive - push) * STIFF - pushVel * DAMP) * dt;
+      // tanh soft-limits the push: slow moves stay proportional, hard flicks flatten out
+      const drive = Math.tanh(hovering ? (targetX - smoothX) / 140 : 0);
+
+      // low-pass the drive so sudden flicks ramp in instead of snapping
+      eased += (drive - eased) * Math.min(1, dt * 8);
+
+      // gently underdamped spring: a soft overshoot, then it settles
+      pushVel += ((eased - push) * STIFF - pushVel * DAMP) * dt;
       push += pushVel * dt;
 
       // keep the reaction alive until the spring has settled
       const energy = Math.abs(push) + Math.abs(pushVel) * 0.1;
       const wantActive = hovering || energy > 0.02 ? 1 : 0;
       shared.uActive.value +=
-        (wantActive - shared.uActive.value) * Math.min(1, dt * 6);
+        (wantActive - shared.uActive.value) * Math.min(1, dt * 5);
 
       shared.uMouse.value = smoothX;
       shared.uPush.value = push;
       shared.uWobble.value = THREE.MathUtils.clamp(
-        Math.abs(pushVel) * 0.1,
+        Math.abs(pushVel) * 0.06,
         0,
         1,
       );
