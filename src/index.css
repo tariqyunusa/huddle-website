@@ -13,11 +13,10 @@
   --color-rose: #fde8e8;
   --color-rose-ink: #c2342b;
 
-  /* trees, back to front, then the ground band */
-  --color-tree-1: #cfe1ff;
-  --color-tree-2: #9ec4ff;
-  --color-tree-3: #3f89ff;
-  --color-tree-4: #0a35a8;
+  /* top of the hero; the nav uses the same color */
+  --color-hero: #e9e9ec;
+
+  /* ground band under the forest */
   --color-ground: #0b5bf0;
 
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
@@ -38,14 +37,18 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-.display {
-  font-family: var(--font-serif);
-  font-weight: 400;
-  letter-spacing: -0.02em;
-  line-height: 1.08;
-}
-.hero-bg {
-  background: linear-gradient(#e9e9ec, #fff 180px);
+/* in a layer so Tailwind utilities (leading-*, tracking-*) can override them */
+@layer components {
+  .display {
+    font-family: var(--font-serif);
+    font-weight: 400;
+    letter-spacing: -0.02em;
+    line-height: 1.08;
+  }
+  /* solid under the 64px nav, then fades to white */
+  .hero-bg {
+    background: linear-gradient(to bottom, var(--color-hero) 64px, #fff 260px);
+  }
 }
 
 /* Lenis */
