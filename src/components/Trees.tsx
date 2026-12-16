@@ -1,226 +1,145 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import * as THREE from "three";
 import { gsap, prefersReducedMotion } from "@/lib/gsap";
+import { buildForest, LW } from "@/lib/forest";
 
 const BASE_W = 1440; // world units visible at minimum
-const BASE_H = 240;
-const SPAN = 1900; // trees are generated from -SPAN to +SPAN
-const RADIUS = 170; // how far from the cursor trees still react (world units)
-const LEAN = 34; // max sideways bend of a tree top
+const BASE_H = 240; // world height of the trees slot
+const RADIUS = 170; // how far from the cursor the grass still reacts
+const LEAN = 34; // max sideways bend at full strength
+const GRASS_AMP = 0.7; // how strongly the grass reacts (trees stay still)
 const STIFF = 60; // spring stiffness: higher = snappier
 const DAMP = 7; // spring damping: lower = bouncier
-
-type Rgb = [number, number, number];
-type Layer = {
-  token: string;
-  fallback: string;
-  base: number;
-  step: number;
-  h: [number, number];
-  depth: number;
-  seed: number;
-};
-
-// back to front; depth scales how strongly a row reacts
-const LAYERS: Layer[] = [
-  {
-    token: "--color-tree-1",
-    fallback: "#cfe1ff",
-    base: 70,
-    step: 44,
-    h: [100, 150],
-    depth: 0.25,
-    seed: 1,
-  },
-  {
-    token: "--color-tree-2",
-    fallback: "#9ec4ff",
-    base: 50,
-    step: 40,
-    h: [90, 135],
-    depth: 0.5,
-    seed: 2,
-  },
-  {
-    token: "--color-tree-3",
-    fallback: "#3f89ff",
-    base: 28,
-    step: 36,
-    h: [78, 118],
-    depth: 0.75,
-    seed: 3,
-  },
-  {
-    token: "--color-tree-4",
-    fallback: "#0a35a8",
-    base: 2,
-    step: 32,
-    h: [62, 100],
-    depth: 1,
-    seed: 4,
-  },
+const LEAF_COUNT = 22;
+const LEAF_COLORS = [
+  "#8ebcf7",
+  "#dcecff",
+  "#2a68d6",
+  "#1b55c2",
+  "#a9caf8",
+  "#0e3180",
 ];
 
-const VERT = /* glsl */ `
+const COMMON = /* glsl */ `
   uniform float uTime;
-  uniform float uMouse;   // cursor x in world units
-  uniform float uPush;    // spring-driven push, about -1..1
-  uniform float uWobble;  // spring energy, drives the per-tree jiggle
+  uniform float uMouse;
+  uniform float uPush;
+  uniform float uWobble;
   uniform float uRadius;
-  uniform float uActive;  // 0 when nothing is reacting
+  uniform float uActive;
   uniform float uIdle;
-  uniform float uAmp;     // per-row strength
-  attribute float aSway;  // 0 at the base, 1 at the tip
-  attribute float aPhase;
-  attribute float aCx;    // trunk x of the tree this vertex belongs to
-  attribute vec3 aColor;
-  varying vec3 vColor;
+`;
+
+const LAYER_VERT = /* glsl */ `
+  ${COMMON}
+  uniform float uAmp;
+  uniform float uRef;
+  varying vec2 vUv;
+  varying float vY;
   void main() {
-    float s = aSway * aSway;
-    // only trees near the cursor feel the push
-    float infl = 1.0 - smoothstep(0.0, uRadius, abs(aCx - uMouse));
-    infl *= infl * uActive;
-    // each tree rings at its own frequency during the rebound
-    float wob = sin(uTime * (9.0 + aPhase) + aPhase * 3.0) * uWobble * 0.25;
-    float bend = (uPush + wob) * infl * uAmp * ${LEAN.toFixed(1)}
-               + sin(uTime * 0.9 + aPhase) * 1.2 * uIdle;
+    vUv = uv;
     vec3 p = position;
+    vY = p.y;
+    float s = clamp(p.y / uRef, 0.0, 1.0);
+    s *= s;
+    // only the stretch of grass near the cursor reacts (uAmp is 0 for the trees)
+    float infl = 1.0 - smoothstep(0.0, uRadius, abs(p.x - uMouse));
+    infl *= infl * uActive;
+    float wob = sin(uTime * (9.0 + p.x * 0.01) + p.x * 0.07) * uWobble * 0.25;
+    float bend = (uPush + wob) * infl * uAmp * ${LEAN.toFixed(1)}
+               + sin(uTime * 0.6 + p.x * 0.015) * 1.6 * uIdle * uAmp;
     p.x += s * bend;
-    vColor = aColor;
+    p.y -= s * abs(bend) * 0.12;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
   }
 `;
-const FRAG = /* glsl */ `
-  varying vec3 vColor;
-  void main() { gl_FragColor = vec4(vColor, 1.0); }
+const LAYER_FRAG = /* glsl */ `
+  uniform sampler2D uMap;
+  uniform float uFade;
+  uniform float uTopY;
+  varying vec2 vUv;
+  varying float vY;
+  void main() {
+    vec4 c = texture2D(uMap, vUv);
+    // soft fade where the canvas ends, so tall edge trees never get a hard cut
+    float top = 1.0 - smoothstep(uTopY - 46.0, uTopY, vY);
+    gl_FragColor = vec4(c.rgb, c.a * uFade * top);
+  }
 `;
 
-// seeded PRNG: the forest is identical on every load
-function rng(seed: number) {
-  return () => {
+const LEAF_VERT = /* glsl */ `
+  ${COMMON}
+  attribute vec4 aSeed;  // x0, y0, drift speed, sway amount
+  attribute vec4 aMore;  // phase, size, spin, flip speed
+  attribute vec3 aColor;
+  varying vec3 vColor;
+  void main() {
+    float t = uTime * uIdle;
+    float x = mod(aSeed.x + 780.0 + t * aSeed.z, 1560.0) - 780.0 + sin(t * 0.7 + aMore.x) * aSeed.w;
+    float y = aSeed.y + sin(t * 0.9 + aMore.x * 1.7) * 14.0 + sin(t * 0.37 + aMore.x) * 8.0;
+    float ang = sin(t * 0.8 + aMore.x) * 0.9 + t * aMore.z;
+    float flip = 0.35 + 0.65 * abs(cos(t * aMore.w + aMore.x));
+    vec2 q = position.xy * aMore.y;
+    q.y *= flip;
+    float c = cos(ang);
+    float s = sin(ang);
+    q = vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(x + q.x, y + q.y, 0.0, 1.0);
+    vColor = aColor;
+  }
+`;
+const LEAF_FRAG = /* glsl */ `
+  uniform float uFade;
+  varying vec3 vColor;
+  void main() { gl_FragColor = vec4(vColor, 0.92 * uFade); }
+`;
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.replace("#", ""), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function buildLeaves() {
+  let seed = 77;
+  const r = () => {
     seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
 
-function hexToRgb(hex: string): Rgb {
-  let h = hex.trim().replace("#", "");
-  if (h.length === 3)
-    h = h
-      .split("")
-      .map((c) => c + c)
-      .join("");
-  const n = parseInt(h, 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
-}
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.8, 0);
+  shape.quadraticCurveTo(-0.2, -0.5, 0.8, 0);
+  shape.quadraticCurveTo(-0.2, 0.5, -0.8, 0);
+  const base = new THREE.ShapeGeometry(shape);
 
-// One side of a spruce, from the tip down. dx = distance from the trunk, dy = distance below the tip.
-function profile(
-  r: () => number,
-  h: number,
-  w: number,
-  tiers: number,
-): [number, number][] {
-  const env = (y: number) => (w / 2) * Math.pow(Math.max(y, 0) / h, 0.88);
-  const pts: [number, number][] = [];
-  for (let i = 0; i < tiers; i++) {
-    const t0 = i / tiers;
-    const t1 = (i + 1) / tiers;
-    const yIn = h * (t0 + 0.025 + 0.02 * r());
-    const yOut = h * (t1 - 0.01 - 0.06 * r());
-    const xIn = env(yIn) * (0.22 + 0.12 * r());
-    const xOut = env(yOut) * (0.9 + 0.18 * r());
-    pts.push([xIn, yIn]);
-    // arched middle point so each branch droops instead of running straight
-    pts.push([xIn + (xOut - xIn) * 0.55, yIn + (yOut - yIn) * 0.36]);
-    pts.push([xOut, yOut]);
-  }
-  return pts;
-}
+  const g = new THREE.InstancedBufferGeometry();
+  g.setAttribute("position", base.getAttribute("position"));
+  g.setIndex(base.getIndex());
+  base.dispose();
 
-type Buf = {
-  pos: number[];
-  sway: number[];
-  phase: number[];
-  cx: number[];
-  col: number[];
-  idx: number[];
-};
-
-function addHalf(
-  b: Buf,
-  pts: THREE.Vector2[],
-  cx: number,
-  base: number,
-  h: number,
-  phase: number,
-  rgb: Rgb,
-  mul: number,
-) {
-  const faces = THREE.ShapeUtils.triangulateShape(pts, []);
-  const start = b.pos.length / 3;
-  for (const p of pts) {
-    const s = THREE.MathUtils.clamp((p.y - base) / h, 0, 1);
-    const k = mul * (0.86 + 0.14 * s); // darker toward the base
-    b.pos.push(p.x, p.y, 0);
-    b.sway.push(s);
-    b.phase.push(phase);
-    b.cx.push(cx);
-    b.col.push(
-      Math.min(1, rgb[0] * k),
-      Math.min(1, rgb[1] * k),
-      Math.min(1, rgb[2] * k),
+  const aSeed = new Float32Array(LEAF_COUNT * 4);
+  const aMore = new Float32Array(LEAF_COUNT * 4);
+  const aColor = new Float32Array(LEAF_COUNT * 3);
+  for (let i = 0; i < LEAF_COUNT; i++) {
+    aSeed.set(
+      [-780 + r() * 1560, 26 + r() * 130, 5 + r() * 9, 8 + r() * 22],
+      i * 4,
+    );
+    aMore.set(
+      [r() * 6.28, 3 + r() * 3.6, (r() - 0.5) * 0.8, 0.8 + r() * 1.4],
+      i * 4,
+    );
+    aColor.set(
+      hexToRgb(LEAF_COLORS[Math.floor(r() * LEAF_COLORS.length)]),
+      i * 3,
     );
   }
-  for (const f of faces) b.idx.push(start + f[0], start + f[1], start + f[2]);
-}
-
-function buildLayer(cfg: Layer, rgb: Rgb) {
-  const r = rng(cfg.seed * 9973);
-  const b: Buf = { pos: [], sway: [], phase: [], cx: [], col: [], idx: [] };
-
-  for (let x = -SPAN; x < SPAN; x += cfg.step * (0.65 + r() * 0.7)) {
-    let h = cfg.h[0] + r() * (cfg.h[1] - cfg.h[0]);
-    if (r() < 0.12) h *= 1.22; // the odd tall one
-    const w = h * (0.4 + r() * 0.16);
-    const tiers = Math.round(6 + h / 16);
-    const tone = 0.96 + r() * 0.08;
-    const phase = r() * Math.PI * 2;
-    const tipOff = (r() - 0.5) * w * 0.14;
-
-    for (const sign of [1, -1] as const) {
-      const pts = (
-        [[0, 0], ...profile(r, h, w, tiers), [0, h]] as [number, number][]
-      ).map(
-        ([dx, dy]) =>
-          new THREE.Vector2(
-            x + sign * dx + tipOff * (1 - dy / h),
-            cfg.base + h - dy,
-          ),
-      );
-      // light from the upper left: left face lit, right face shaded
-      addHalf(
-        b,
-        pts,
-        x,
-        cfg.base,
-        h,
-        phase,
-        rgb,
-        tone * (sign === -1 ? 1.05 : 0.93),
-      );
-    }
-  }
-
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.Float32BufferAttribute(b.pos, 3));
-  g.setAttribute("aSway", new THREE.Float32BufferAttribute(b.sway, 1));
-  g.setAttribute("aPhase", new THREE.Float32BufferAttribute(b.phase, 1));
-  g.setAttribute("aCx", new THREE.Float32BufferAttribute(b.cx, 1));
-  g.setAttribute("aColor", new THREE.Float32BufferAttribute(b.col, 3));
-  g.setIndex(b.idx);
+  g.setAttribute("aSeed", new THREE.InstancedBufferAttribute(aSeed, 4));
+  g.setAttribute("aMore", new THREE.InstancedBufferAttribute(aMore, 4));
+  g.setAttribute("aColor", new THREE.InstancedBufferAttribute(aColor, 3));
+  g.instanceCount = LEAF_COUNT;
   return g;
 }
 
@@ -230,12 +149,18 @@ type Props = {
   ground?: string;
   /** Rendered inside the ground band (footer text, links) */
   children?: ReactNode;
+  /** How far tall edge trees may rise above the slot, as a fraction of its height */
+  rise?: number;
+  /** Different seed = a different forest */
+  variant?: number;
 };
 
 export default function Trees({
   className = "",
   ground = "h-8",
   children,
+  rise = 0.6,
+  variant = 0,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
 
@@ -245,17 +170,20 @@ export default function Trees({
 
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+      renderer = new THREE.WebGLRenderer({ alpha: true, antialias: false });
     } catch {
       return; // no WebGL: the ground band still renders
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setClearColor(0x000000, 0);
+    // the canvas is taller than the slot and overflows upward; it never takes pointer events
     Object.assign(renderer.domElement.style, {
       position: "absolute",
-      inset: "0",
+      left: "0",
+      bottom: "0",
       width: "100%",
-      height: "100%",
+      height: `${(1 + rise) * 100}%`,
+      pointerEvents: "none",
     });
     el.appendChild(renderer.domElement);
 
@@ -263,7 +191,6 @@ export default function Trees({
     const camera = new THREE.OrthographicCamera(-1, 1, 1, 0, -10, 10);
     const reduce = prefersReducedMotion();
 
-    // shared by every row; only uAmp differs per row
     const shared = {
       uTime: { value: 0 },
       uMouse: { value: 0 },
@@ -272,27 +199,9 @@ export default function Trees({
       uRadius: { value: RADIUS },
       uActive: { value: 0 },
       uIdle: { value: reduce ? 0 : 1 },
+      uFade: { value: 0 },
+      uTopY: { value: 400 },
     };
-
-    const css = getComputedStyle(document.documentElement);
-    const materials: THREE.ShaderMaterial[] = [];
-    const meshes = LAYERS.map((cfg, i) => {
-      const rgb = hexToRgb(css.getPropertyValue(cfg.token) || cfg.fallback);
-      const material = new THREE.ShaderMaterial({
-        vertexShader: VERT,
-        fragmentShader: FRAG,
-        uniforms: { ...shared, uAmp: { value: 0.5 + 0.5 * cfg.depth } },
-        side: THREE.DoubleSide,
-        depthTest: false,
-        depthWrite: false,
-      });
-      materials.push(material);
-      const mesh = new THREE.Mesh(buildLayer(cfg, rgb), material);
-      mesh.renderOrder = i;
-      mesh.frustumCulled = false;
-      scene.add(mesh);
-      return mesh;
-    });
 
     const draw = () => renderer.render(scene, camera);
 
@@ -300,32 +209,98 @@ export default function Trees({
       const cw = el.clientWidth;
       const ch = el.clientHeight;
       if (!cw || !ch) return;
-      renderer.setSize(cw, ch, false);
-      // "cover": keep trees proportional, crop the sides or the top
+      const canvasH = ch * (1 + rise);
+      renderer.setSize(cw, canvasH, false);
+      // "cover": keep the forest proportional, crop the sides or the top
       const s = Math.max(cw / BASE_W, ch / BASE_H);
       const vw = cw / s;
-      const vh = ch / s;
+      const vh = canvasH / s;
       camera.left = -vw / 2;
       camera.right = vw / 2;
       camera.top = vh;
       camera.bottom = 0;
       camera.updateProjectionMatrix();
+      shared.uTopY.value = vh;
       draw();
     };
     const ro = new ResizeObserver(resize);
     ro.observe(el);
     resize();
 
+    // paint the forest in chunks, then build the layers as it arrives
+    const disposables: { dispose(): void }[] = [];
+    let cancelled = false;
+    buildForest(variant).then((arts) => {
+      if (cancelled) return;
+
+      arts.forEach((art, i) => {
+        const isGrass = i === arts.length - 1; // the grass is the last layer
+        const tex = new THREE.CanvasTexture(art.canvas);
+        tex.minFilter = THREE.LinearFilter;
+        tex.generateMipmaps = false;
+        const geo = new THREE.PlaneGeometry(
+          LW,
+          art.worldH,
+          Math.round(LW / 10),
+          Math.max(2, Math.round(art.worldH / 10)),
+        );
+        geo.translate(0, art.worldH / 2, 0);
+        const mat = new THREE.ShaderMaterial({
+          vertexShader: LAYER_VERT,
+          fragmentShader: LAYER_FRAG,
+          uniforms: {
+            ...shared,
+            uMap: { value: tex },
+            uAmp: { value: isGrass ? GRASS_AMP : 0 }, // trees stand still
+            uRef: { value: art.ref },
+          },
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = i; // grass (last) draws on top
+        mesh.frustumCulled = false;
+        scene.add(mesh);
+        disposables.push(tex, geo, mat);
+      });
+
+      // floating leaves sit between the front trees and the grass
+      const leafGeo = buildLeaves();
+      const leafMat = new THREE.ShaderMaterial({
+        vertexShader: LEAF_VERT,
+        fragmentShader: LEAF_FRAG,
+        uniforms: shared,
+        side: THREE.DoubleSide,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      const leaves = new THREE.Mesh(leafGeo, leafMat);
+      leaves.renderOrder = 4.5;
+      leaves.frustumCulled = false;
+      scene.add(leaves);
+      disposables.push(leafGeo, leafMat);
+
+      if (reduce) {
+        shared.uFade.value = 1;
+        draw();
+      } else {
+        gsap.to(shared.uFade, { value: 1, duration: 1.4, ease: "power2.out" });
+      }
+    });
+
     const dispose = () => {
+      cancelled = true;
+      gsap.killTweensOf(shared.uFade);
       ro.disconnect();
-      meshes.forEach((m) => m.geometry.dispose());
-      materials.forEach((m) => m.dispose());
+      disposables.forEach((d) => d.dispose());
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();
     };
 
-    // reduced motion: one static frame
+    // reduced motion: static forest, no interaction
     if (reduce) return dispose;
 
     let targetX = 0; // cursor in world units
@@ -353,7 +328,7 @@ export default function Trees({
       hovering = false;
     };
 
-    // listeners live on the trees only, not the window
+    // listeners live on the trees slot only, not the window
     el.addEventListener("pointerenter", onEnter);
     el.addEventListener("pointermove", onMove, { passive: true });
     el.addEventListener("pointerleave", onLeave);
@@ -370,13 +345,10 @@ export default function Trees({
       if (!visible) return;
       const dt = Math.min(delta / 1000, 0.033);
 
-      // the gap between cursor and its smoothed follower is the "wind"
       smoothX += (targetX - smoothX) * Math.min(1, dt * 7);
 
       // tanh soft-limits the push: slow moves stay proportional, hard flicks flatten out
       const drive = Math.tanh(hovering ? (targetX - smoothX) / 140 : 0);
-
-      // low-pass the drive so sudden flicks ramp in instead of snapping
       eased += (drive - eased) * Math.min(1, dt * 8);
 
       // gently underdamped spring: a soft overshoot, then it settles
@@ -409,14 +381,14 @@ export default function Trees({
       io.disconnect();
       dispose();
     };
-  }, []);
+  }, [rise, variant]);
 
   return (
     <div className={`w-full ${className}`}>
       <div
         ref={host}
         aria-hidden
-        className="relative h-[clamp(110px,15vw,210px)] touch-pan-y overflow-hidden"
+        className="relative h-[clamp(110px,15vw,210px)] touch-pan-y"
       />
       <div className={`-mt-px bg-ground ${ground}`}>{children}</div>
     </div>
