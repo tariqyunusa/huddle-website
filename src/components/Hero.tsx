@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { ArrowDown, ArrowRight } from "lucide-react";
 import { gsap, prefersReducedMotion } from "@/lib/gsap";
 import { Button, Em, Eyebrow } from "./ui";
-import Trees from "./Trees";
+import WorkspaceMock from "./WorkspaceMock";
 
 export default function Hero() {
   const root = useRef<HTMLElement>(null);
@@ -22,12 +22,12 @@ export default function Hero() {
   }, []);
 
   return (
-    <section ref={root} className="hero-bg pt-44">
+    <section ref={root} className="hero-bg pb-24 pt-44">
       <div className="mx-auto max-w-[900px] px-6 text-center">
         <Eyebrow className="hero-in">
           AI built for teams — Shared memory architecture
         </Eyebrow>
-        <h1 className="display hero-in mt-9 text-[clamp(44px,7vw,72px)]">
+        <h1 className="display hero-in mt-9 text-[clamp(44px,7vw,72px)] leading-[1.15]">
           Your team thinks together.
           <br />
           <Em>Now your AI can too.</Em>
@@ -49,7 +49,10 @@ export default function Hero() {
           certified
         </p>
       </div>
-      <Trees ground="h-8" className="mt-20" />
+
+      <div className="hero-in mx-auto mt-16 max-w-[1120px] px-6">
+        <WorkspaceMock />
+      </div>
     </section>
   );
 }
