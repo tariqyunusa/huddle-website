@@ -32,7 +32,7 @@ export default function Nav() {
   return (
     <header
       onFocusCapture={() => setHidden(false)}
-      className={`fixed inset-x-0 top-0 z-50 border-b bg-white transition-transform duration-300 ease-out motion-reduce:transition-none ${
+      className={`fixed inset-x-0 top-0 z-50 border-b bg-hero transition-transform duration-300 ease-out motion-reduce:transition-none ${
         hidden ? "-translate-y-full" : "translate-y-0"
       } ${scrolled ? "border-line" : "border-transparent"}`}
     >
@@ -64,7 +64,7 @@ export default function Nav() {
             Join the waitlist
           </Button>
           <span
-            className="hidden size-8 rounded-full bg-wash-2 sm:block"
+            className="hidden size-8 rounded-full bg-white/70 sm:block"
             aria-hidden
           />
         </div>

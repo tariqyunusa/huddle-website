@@ -1,7 +1,6 @@
 import SmoothScroll from "@/components/SmoothScroll";
 import Nav from "@/components/Nav";
 import Hero from "@/components/Hero";
-import WorkspaceMock from "@/components/WorkspaceMock";
 import Problem from "@/components/Problem";
 import SharedMemory from "@/components/SharedMemory";
 import Features from "@/components/Features";
@@ -17,7 +16,6 @@ export default function App() {
       <Nav />
       <main>
         <Hero />
-        <WorkspaceMock />
         <Problem />
         <SharedMemory />
         <Features />
